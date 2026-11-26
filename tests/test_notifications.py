@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from phoenix_patcher.notification_cache import (
+    AccountCache,
+    PhoenixCacheMonitor,
+    ToastMessage,
+    read_status_from_preloaded_settings,
+)
+from phoenix_patcher.notifications import build_toast_xml
+
+
+def varint(value: int) -> bytes:
+    encoded = bytearray()
+    while value > 0x7F:
+        encoded.append((value & 0x7F) | 0x80)
+        value >>= 7
+    encoded.append(value)
+    return bytes(encoded)
+
+
+def field(number: int, value: bytes) -> bytes:
+    return varint((number << 3) | 2) + varint(len(value)) + value
+
+
+def settings_with_status(status: str) -> bytes:
+    wrapped = field(1, status.encode())
+    status_settings = field(1, wrapped)
+    return field(11, status_settings)
+
+
+class PhoenixNotificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.database = self.root / "cache.sqlite"
+        self.connection = sqlite3.connect(self.database)
+        for table in (
+            "messages",
+            "channels",
+            "guilds",
+            "members",
+            "read_states",
+            "user_guild_settings",
+            "user_settings_proto",
+        ):
+            self.connection.execute(f"CREATE TABLE {table} (k TEXT PRIMARY KEY, v BLOB NOT NULL)")
+        self.connection.commit()
+        self.account = AccountCache("100", self.database)
+        self.monitor = PhoenixCacheMonitor(self.account, self.root / "cursor.json")
+        self.deliveries: list[ToastMessage] = []
+        self.message_id = 1000
+        self.set_status("online")
+        self.put_json(
+            "channels",
+            f"{0:020d}:{200:020d}",
+            {"id": "200", "type": 1, "recipients": []},
+        )
+        self.put_json(
+            "channels",
+            f"{300:020d}:{400:020d}",
+            {"id": "400", "type": 0, "guild_id": "300", "name": "general"},
+        )
+        self.put_json(
+            "guilds",
+            f"{300:020d}",
+            {
+                "properties": {"id": "300", "name": "Test Guild"},
+                "roles": [{"id": "500", "name": "Members"}],
+            },
+        )
+        self.put_json(
+            "members",
+            f"{300:020d}:{100:020d}",
+            {"user_id": "100", "roles": ["500"]},
+        )
+        self.put_json(
+            "user_guild_settings",
+            f"{0:020d}",
+            {"muted": False, "channel_overrides": []},
+        )
+        self.put_json(
+            "user_guild_settings",
+            f"{300:020d}",
+            {
+                "muted": False,
+                "suppress_everyone": False,
+                "suppress_roles": False,
+                "message_notifications": 1,
+                "channel_overrides": [],
+            },
+        )
+        self.monitor.baseline()
+
+    def tearDown(self) -> None:
+        self.connection.close()
+        self.temporary.cleanup()
+
+    def put_json(self, table: str, key: str, value: dict) -> None:
+        encoded = json.dumps(value).encode()
+        self.connection.execute(
+            f"INSERT OR REPLACE INTO {table} (k, v) VALUES (?, ?)", (key, encoded)
+        )
+        self.connection.commit()
+
+    def set_status(self, status: str) -> None:
+        self.connection.execute(
+            "INSERT OR REPLACE INTO user_settings_proto (k, v) VALUES (?, ?)",
+            ("settings.preloaded", settings_with_status(status)),
+        )
+        self.connection.commit()
+
+    def add_message(
+        self,
+        *,
+        channel: str = "200",
+        guild: str | None = None,
+        author: str = "900",
+        content: str = "Hello",
+        mentions: list | None = None,
+        roles: list | None = None,
+        everyone: bool = False,
+        ack: str | None = None,
+    ) -> str:
+        self.message_id += 1
+        message_id = str(self.message_id)
+        message = {
+            "id": message_id,
+            "channel_id": channel,
+            "author": {"id": author, "username": "test-user", "global_name": "Test User"},
+            "content": content,
+            "type": 0,
+            "mentions": mentions or [],
+            "mention_roles": roles or [],
+            "mention_everyone": everyone,
+        }
+        if guild:
+            message["guild_id"] = guild
+        self.put_json("messages", f"{channel}:{message_id}", message)
+        if ack is not None:
+            self.put_json(
+                "read_states",
+                f"{int(channel):020d}",
+                {"ack_message_id": ack, "last_message_id": message_id},
+            )
+        return message_id
+
+    def poll(self) -> int:
+        return self.monitor.poll(self.deliveries.append)
+
+    def test_baseline_ignores_history_and_formats_direct_message(self) -> None:
+        self.add_message(content="Historical")
+        self.monitor.baseline()
+        self.assertEqual(self.poll(), 0)
+
+        message_id = self.add_message(content="Hello <@100>", mentions=[{"id": "100", "global_name": "Me"}])
+        self.assertEqual(self.poll(), 1)
+        toast = self.deliveries[0]
+        self.assertEqual(toast.title, "Test User")
+        self.assertEqual(toast.body, "Hello @Me")
+        self.assertEqual(toast.attribution, "Direct message")
+        self.assertEqual(toast.launch_url, f"discord://-/channels/@me/200/{message_id}")
+
+    def test_dnd_suppresses_messages_permanently(self) -> None:
+        self.set_status("dnd")
+        self.add_message()
+        self.assertEqual(self.poll(), 0)
+        self.set_status("online")
+        self.assertEqual(self.poll(), 0)
+        self.assertEqual(self.deliveries, [])
+
+    def test_guild_direct_role_and_everyone_mentions(self) -> None:
+        self.add_message(channel="400", guild="300", content="No mention")
+        self.add_message(
+            channel="400",
+            guild="300",
+            content="Hi <@100>",
+            mentions=[{"id": "100", "global_name": "Me"}],
+        )
+        self.add_message(channel="400", guild="300", content="Role <@&500>", roles=["500"])
+        self.add_message(channel="400", guild="300", content="@here", everyone=True)
+        self.assertEqual(self.poll(), 3)
+        self.assertEqual(self.deliveries[0].body, "Hi @Me")
+        self.assertEqual(self.deliveries[1].body, "Role @Members")
+        self.assertTrue(all(item.attribution == "Test Guild · #general" for item in self.deliveries))
+        self.assertEqual(self.poll(), 0)
+
+    def test_self_read_muted_and_suppressed_messages_are_ignored(self) -> None:
+        self.add_message(author="100")
+        read_message = self.add_message()
+        self.add_message(ack=read_message)
+        self.put_json(
+            "user_guild_settings",
+            f"{0:020d}",
+            {
+                "muted": False,
+                "channel_overrides": [{"channel_id": "200", "muted": True}],
+            },
+        )
+        self.add_message()
+        self.put_json(
+            "user_guild_settings",
+            f"{300:020d}",
+            {
+                "muted": False,
+                "suppress_everyone": True,
+                "suppress_roles": True,
+                "message_notifications": 1,
+                "channel_overrides": [],
+            },
+        )
+        self.add_message(channel="400", guild="300", everyone=True)
+        self.add_message(channel="400", guild="300", roles=["500"])
+        self.assertEqual(self.poll(), 0)
+
+    def test_direct_mention_survives_no_messages_setting(self) -> None:
+        self.put_json(
+            "user_guild_settings",
+            f"{300:020d}",
+            {
+                "muted": False,
+                "suppress_everyone": False,
+                "suppress_roles": False,
+                "message_notifications": 2,
+                "channel_overrides": [],
+            },
+        )
+        self.add_message(channel="400", guild="300", everyone=True)
+        self.add_message(channel="400", guild="300", mentions=[{"id": "100"}])
+        self.assertEqual(self.poll(), 1)
+
+    def test_status_parser_rejects_malformed_protobuf(self) -> None:
+        self.assertIsNone(read_status_from_preloaded_settings(b"\xff\xff"))
+        self.assertEqual(read_status_from_preloaded_settings(settings_with_status("idle")), "idle")
+
+    def test_toast_xml_escapes_content_and_preserves_deep_link(self) -> None:
+        message = ToastMessage(
+            "A <B> & C",
+            "5 < 7 & 9 > 3",
+            "Test · #general",
+            "discord://-/channels/300/400/1001",
+        )
+        root = ET.fromstring(build_toast_xml(message))
+        texts = root.findall("./visual/binding/text")
+        self.assertEqual(texts[0].text, "A <B> & C")
+        self.assertEqual(texts[1].text, "5 < 7 & 9 > 3")
+        self.assertEqual(root.get("launch"), message.launch_url)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+import base64
+import ctypes
+import hashlib
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from .core import (
+    PatcherError,
+    _atomic_json_write,
+    discover_executable,
+    find_running_instances,
+    sha256_file,
+)
+from .notification_cache import (
+    AccountCache,
+    CacheError,
+    PhoenixCacheMonitor,
+    ToastMessage,
+    discover_account_cache,
+)
+
+AUTOSTART_VALUE = "PhoenixNotifications"
+APP_USER_MODEL_ID = "com.discord.libdiscord"
+
+
+class NotificationError(PatcherError):
+    pass
+
+
+@dataclass(frozen=True)
+class NotificationStatus:
+    enabled: bool
+    autostart: bool
+    running_pids: tuple[int, ...]
+    companion_path: Path
+    data_dir: Path
+    heartbeat: str | None
+    last_error: str | None
+    notified_count: int
+
+
+def build_toast_xml(message: ToastMessage) -> bytes:
+    toast = ET.Element("toast", {"duration": "short"})
+    if message.launch_url:
+        toast.set("activationType", "protocol")
+        toast.set("launch", message.launch_url)
+    visual = ET.SubElement(toast, "visual")
+    binding = ET.SubElement(visual, "binding", {"template": "ToastGeneric"})
+    ET.SubElement(binding, "text").text = message.title
+    ET.SubElement(binding, "text").text = message.body
+    if message.attribution:
+        ET.SubElement(binding, "text", {"placement": "attribution"}).text = message.attribution
+    ET.SubElement(toast, "audio", {"src": "ms-winsoundevent:Notification.Default"})
+    return ET.tostring(toast, encoding="utf-8", xml_declaration=True)
+
+
+class WindowsToastSender:
+    """Submit generic Windows toasts through the Windows PowerShell WinRT bridge."""
+
+    def send(self, message: ToastMessage) -> None:
+        if sys.platform != "win32":
+            raise NotificationError("Windows toast notifications require Windows.")
+        payload = base64.b64encode(build_toast_xml(message)).decode("ascii")
+        script = f"""
+$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}')))
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{APP_USER_MODEL_ID}')
+$notifier.Show($toast)
+"""
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        powershell = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32"
+            / "WindowsPowerShell"
+            / "v1.0"
+            / "powershell.exe"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    str(powershell),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-EncodedCommand",
+                    encoded,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise NotificationError(f"Could not submit the Windows toast: {error}") from error
+        if result.returncode != 0:
+            raise NotificationError(
+                f"Windows rejected the toast (PowerShell exit code {result.returncode})."
+            )
+
+
+class NotificationManager:
+    def __init__(self, install_root: Path, phoenix_executable: Path | None = None) -> None:
+        self.install_root = install_root.expanduser().absolute()
+        self.phoenix_executable = (
+            phoenix_executable.expanduser().absolute()
+            if phoenix_executable
+            else self.install_root / "app" / "Discord.exe"
+        )
+        self.data_dir = self.install_root / "patcher-notifications"
+        self.companion_path = self.data_dir / "PhoenixNotifications.exe"
+        self.config_path = self.data_dir / "config.json"
+        self.state_path = self.data_dir / "cursor.json"
+        self.runtime_path = self.data_dir / "service.json"
+        self.log_path = self.data_dir / "notifications.log"
+
+    def _config(self) -> dict:
+        try:
+            value = json.loads(self.config_path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+
+    def enabled(self) -> bool:
+        return self._config().get("enabled") is True
+
+    def _write_enabled(self, enabled: bool) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_json_write(
+            self.config_path,
+            {
+                "enabled": enabled,
+                "scope": "mentions_and_dms",
+                "poll_interval_seconds": 1.5,
+            },
+        )
+
+    def _runtime(self) -> dict:
+        try:
+            value = json.loads(self.runtime_path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+
+    @staticmethod
+    def _pid_exists(pid: int) -> bool:
+        if pid <= 0 or sys.platform != "win32":
+            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+
+    def _running_pids(self, runtime: dict) -> tuple[int, ...]:
+        if self.companion_path.is_file() and sys.platform == "win32":
+            try:
+                running = find_running_instances(self.companion_path)
+                if running:
+                    return running
+            except PatcherError:
+                pass
+        try:
+            pid = int(runtime.get("pid", 0))
+            heartbeat = datetime.fromisoformat(str(runtime.get("heartbeat", "")))
+            age = abs((datetime.now(timezone.utc) - heartbeat).total_seconds())
+        except (TypeError, ValueError):
+            return ()
+        return (pid,) if age <= 15 and self._pid_exists(pid) else ()
+
+    def _autostart_enabled(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_READ,
+            ) as key:
+                value, _kind = winreg.QueryValueEx(key, AUTOSTART_VALUE)
+                return bool(value)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise NotificationError(f"Could not read notification startup registration: {error}")
+
+    def status(self) -> NotificationStatus:
+        runtime = self._runtime()
+        try:
+            count = max(0, int(runtime.get("notified_count", 0)))
+        except (TypeError, ValueError):
+            count = 0
+        return NotificationStatus(
+            enabled=self.enabled(),
+            autostart=self._autostart_enabled(),
+            running_pids=self._running_pids(runtime),
+            companion_path=self.companion_path,
+            data_dir=self.data_dir,
+            heartbeat=str(runtime.get("heartbeat")) if runtime.get("heartbeat") else None,
+            last_error=str(runtime.get("last_error")) if runtime.get("last_error") else None,
+            notified_count=count,
+        )
+
+    def _command(self) -> list[str]:
+        executable = Path(sys.executable).absolute()
+        if getattr(sys, "frozen", False):
+            return [
+                str(self.companion_path),
+                "--path",
+                str(self.phoenix_executable),
+                "notifications-run",
+            ]
+        pythonw = executable.with_name("pythonw.exe")
+        interpreter = pythonw if pythonw.is_file() else executable
+        entry = Path(__file__).resolve().parent.parent / "PhoenixPatcher.py"
+        return [
+            str(interpreter),
+            str(entry),
+            "--path",
+            str(self.phoenix_executable),
+            "notifications-run",
+        ]
+
+    def _set_autostart(self) -> None:
+        if sys.platform != "win32":
+            raise NotificationError("Notification startup registration requires Windows.")
+        import winreg
+
+        command = subprocess.list2cmdline(self._command())
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, AUTOSTART_VALUE, 0, winreg.REG_SZ, command)
+
+    @staticmethod
+    def _remove_autostart() -> None:
+        if sys.platform != "win32":
+            return
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as key:
+                winreg.DeleteValue(key, AUTOSTART_VALUE)
+        except FileNotFoundError:
+            pass
+
+    def _install_companion(self) -> None:
+        if not getattr(sys, "frozen", False):
+            return
+        source = Path(sys.executable).absolute()
+        if source == self.companion_path.absolute():
+            return
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if self.companion_path.is_file() and sha256_file(source) == sha256_file(self.companion_path):
+            return
+        if self._running_pids(self._runtime()):
+            self._write_enabled(False)
+            if not self._wait_for_stop(6):
+                raise NotificationError(
+                    "The existing notification companion did not exit; close it and retry."
+                )
+        temporary = self.data_dir / f"PhoenixNotifications.{uuid.uuid4().hex}.tmp"
+        try:
+            shutil.copy2(source, temporary)
+            if sha256_file(source) != sha256_file(temporary):
+                raise NotificationError("The installed notification companion failed verification.")
+            os.replace(temporary, self.companion_path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def _wait_for_stop(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self._running_pids(self._runtime()):
+                return True
+            time.sleep(0.2)
+        return not self._running_pids(self._runtime())
+
+    def _start(self) -> None:
+        command = self._command()
+        with open(os.devnull, "r+b") as null:
+            subprocess.Popen(
+                command,
+                cwd=str(self.install_root),
+                stdin=null,
+                stdout=null,
+                stderr=null,
+                close_fds=True,
+                creationflags=(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                ),
+            )
+
+    def enable(self) -> NotificationStatus:
+        discover_account_cache(self.install_root)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._install_companion()
+        self._write_enabled(True)
+        try:
+            self._set_autostart()
+            if not self._running_pids(self._runtime()):
+                self._start()
+        except Exception:
+            self._write_enabled(False)
+            self._remove_autostart()
+            raise
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status = self.status()
+            if status.running_pids:
+                return status
+            time.sleep(0.2)
+        raise NotificationError(
+            f"The notification companion did not report a healthy start. See {self.log_path}"
+        )
+
+    def disable(self) -> NotificationStatus:
+        self._write_enabled(False)
+        self._remove_autostart()
+        self._wait_for_stop(5)
+        return self.status()
+
+    def test_toast(self) -> None:
+        WindowsToastSender().send(
+            ToastMessage(
+                "Phoenix Notifications",
+                "Test successful — new mentions and direct messages will appear here.",
+                "DND remains suppressed",
+                None,
+            )
+        )
+
+
+class NotificationService:
+    def __init__(self, manager: NotificationManager) -> None:
+        self.manager = manager
+        self.stop_event = threading.Event()
+        self.notified_count = 0
+        self._kernel32 = None
+        self.logger = logging.getLogger("phoenix.notifications")
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+
+    def _configure_logging(self) -> None:
+        if self.logger.handlers:
+            return
+        self.manager.data_dir.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            self.manager.log_path, maxBytes=256_000, backupCount=1, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        self.logger.addHandler(handler)
+
+    def _write_runtime(self, state: str, error: str | None = None) -> None:
+        _atomic_json_write(
+            self.manager.runtime_path,
+            {
+                "pid": os.getpid(),
+                "state": state,
+                "heartbeat": datetime.now(timezone.utc).isoformat(),
+                "notified_count": self.notified_count,
+                "last_error": error,
+            },
+        )
+
+    def _acquire_mutex(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        identity = str(self.manager.install_root).casefold().encode("utf-8")
+        suffix = hashlib.sha256(identity).hexdigest()[:20]
+        name = "Local\\PhoenixNotifications-" + suffix
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        self._kernel32 = kernel32
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            raise NotificationError(f"Could not create the notification mutex ({ctypes.get_last_error()}).")
+        if ctypes.get_last_error() == 183:
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+
+    def run(self) -> int:
+        if not self.manager.enabled():
+            return 0
+        self._configure_logging()
+        handle = self._acquire_mutex()
+        if handle is None and sys.platform == "win32":
+            return 0
+        account: AccountCache | None = None
+        monitor: PhoenixCacheMonitor | None = None
+        sender = WindowsToastSender()
+        last_error: str | None = None
+        last_heartbeat = 0.0
+        try:
+            self.logger.info("Notification companion started")
+            self._write_runtime("starting")
+            while self.manager.enabled() and not self.stop_event.is_set():
+                try:
+                    if account is None or monitor is None:
+                        account = discover_account_cache(self.manager.install_root)
+                        monitor = PhoenixCacheMonitor(account, self.manager.state_path)
+                        monitor.baseline()
+                        self.logger.info("Watching the Phoenix message cache")
+                    delivered = monitor.poll(sender.send)
+                    self.notified_count += delivered
+                    if (
+                        delivered
+                        or last_error is not None
+                        or time.monotonic() - last_heartbeat >= 5
+                    ):
+                        self._write_runtime("running")
+                        last_heartbeat = time.monotonic()
+                    last_error = None
+                except (OSError, CacheError, NotificationError, ValueError, sqlite3.Error) as error:
+                    error_text = str(error)
+                    if error_text != last_error:
+                        self.logger.error("%s", error_text)
+                    last_error = error_text
+                    self._write_runtime("waiting" if account is None else "degraded", last_error)
+                    last_heartbeat = time.monotonic()
+                    if isinstance(error, (OSError, sqlite3.Error)):
+                        account = None
+                        monitor = None
+                self.stop_event.wait(1.5)
+        except Exception as error:
+            last_error = str(error)
+            self.logger.exception("Notification companion stopped unexpectedly")
+            self._write_runtime("error", last_error)
+            return 1
+        finally:
+            self.logger.info("Notification companion stopped")
+            try:
+                self._write_runtime("stopped", last_error)
+            except OSError:
+                pass
+            if handle is not None and self._kernel32 is not None:
+                self._kernel32.CloseHandle(handle)
+            for handler in list(self.logger.handlers):
+                handler.close()
+                self.logger.removeHandler(handler)
+        return 0
+
+
+def run_service(executable: Path | None = None) -> int:
+    executable = (executable or discover_executable()).absolute()
+    install_root = (
+        executable.parent.parent if executable.parent.name.lower() == "app" else executable.parent
+    )
+    return NotificationService(NotificationManager(install_root, executable)).run()

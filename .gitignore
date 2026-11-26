@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+
+# Build output
+build/
+dist/
+
+# Local research, capture harnesses, and operator instructions
+analysis/
+/AGENTS.md
+
+# Local/original duplicate branding
+/eni-logo.png
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.bak
