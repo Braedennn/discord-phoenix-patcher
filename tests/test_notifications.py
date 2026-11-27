@@ -6,6 +6,8 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from phoenix_patcher.notification_cache import (
     AccountCache,
@@ -13,7 +15,13 @@ from phoenix_patcher.notification_cache import (
     ToastMessage,
     read_status_from_preloaded_settings,
 )
-from phoenix_patcher.notifications import build_toast_xml
+from phoenix_patcher.notifications import (
+    ACTIVATION_SCHEME,
+    NotificationError,
+    activate_notification,
+    build_toast_xml,
+    notification_activation_url,
+)
 
 
 def varint(value: int) -> bytes:
@@ -250,7 +258,27 @@ class PhoenixNotificationTests(unittest.TestCase):
         texts = root.findall("./visual/binding/text")
         self.assertEqual(texts[0].text, "A <B> & C")
         self.assertEqual(texts[1].text, "5 < 7 & 9 > 3")
-        self.assertEqual(root.get("launch"), message.launch_url)
+        activation = urlsplit(root.get("launch"))
+        self.assertEqual(activation.scheme, ACTIVATION_SCHEME)
+        self.assertEqual(parse_qs(activation.query)["target"], [message.launch_url])
+        self.assertNotEqual(activation.scheme, "discord")
+
+    def test_activation_forwards_directly_to_phoenix_and_rejects_other_targets(self) -> None:
+        executable = self.root / "Discord.exe"
+        executable.write_bytes(b"test")
+        destination = "discord://-/channels/300/400/1001"
+        with patch("phoenix_patcher.notifications.subprocess.Popen") as popen:
+            activate_notification(executable, notification_activation_url(destination))
+            popen.assert_called_once()
+            command = popen.call_args.args[0]
+            self.assertEqual(command[0], str(executable))
+            self.assertEqual(command[1:], ["--url", "--", destination])
+
+        with patch("phoenix_patcher.notifications.subprocess.Popen") as popen:
+            for invalid in (destination, "phoenix-patcher://activate?target=https://example.com"):
+                with self.assertRaises(NotificationError):
+                    activate_notification(executable, invalid)
+            popen.assert_not_called()
 
 
 if __name__ == "__main__":

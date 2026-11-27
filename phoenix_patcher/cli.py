@@ -70,6 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
 def run(argv: list[str]) -> int:
     json_output = "--json" in argv
     try:
+        if len(argv) >= 2 and argv[-2] == "notifications-activate":
+            from .notifications import activate_notification
+
+            service_parser = argparse.ArgumentParser(prog="PhoenixPatcher", add_help=False)
+            service_parser.add_argument("--path", type=Path)
+            service_args = service_parser.parse_args(argv[:-2])
+            executable = service_args.path or discover_executable()
+            activate_notification(executable.absolute(), argv[-1])
+            return 0
         if argv and argv[-1] == "notifications-run":
             from .notifications import run_service
 

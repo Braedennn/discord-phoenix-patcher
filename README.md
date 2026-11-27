@@ -47,6 +47,7 @@ Everything is applied through **Apply fixes**. There are no separate notificatio
 - The notification companion reads Phoenix's local SQLite cache **read-only**. It does not read `accounts.json`, copy tokens, or open another Discord session.
 - Message bodies are not written to logs. Only a database cursor and non-content service health state are stored.
 - Toasts are delivered locally through Windows' built-in notification platform.
+- Toast clicks use a private `phoenix-patcher://` activation handler that forwards the exact channel/message destination directly to Phoenix. The system-wide `discord://` association is never changed.
 
 The three-byte executable modification invalidates Phoenix's original Authenticode signature. The signed original remains in the verified backup.
 
@@ -57,7 +58,7 @@ The three-byte executable modification invalidates Phoenix's original Authentico
 %LOCALAPPDATA%\DiscordPhoenix\patcher-notifications\
 ```
 
-The notification companion registers only the current user's `PhoenixNotifications` startup value. **Restore original** disables the companion and removes that registration.
+The notification companion registers only the current user's `PhoenixNotifications` startup value and the private `phoenix-patcher://` activation handler. **Restore original** disables the companion and removes both registrations.
 
 ## Supported Phoenix build
 

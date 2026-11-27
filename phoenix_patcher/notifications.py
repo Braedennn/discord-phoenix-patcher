@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .core import (
     PatcherError,
@@ -36,6 +37,7 @@ from .notification_cache import (
 
 AUTOSTART_VALUE = "PhoenixNotifications"
 APP_USER_MODEL_ID = "com.discord.libdiscord"
+ACTIVATION_SCHEME = "phoenix-patcher"
 
 
 class NotificationError(PatcherError):
@@ -54,11 +56,43 @@ class NotificationStatus:
     notified_count: int
 
 
+def notification_activation_url(launch_url: str) -> str:
+    return f"{ACTIVATION_SCHEME}://activate?{urlencode({'target': launch_url})}"
+
+
+def activate_notification(executable: Path, activation_url: str) -> None:
+    """Forward a validated notification destination directly to Phoenix."""
+    parsed = urlsplit(activation_url)
+    targets = parse_qs(parsed.query).get("target", [])
+    target = targets[0] if len(targets) == 1 else ""
+    if (
+        parsed.scheme != ACTIVATION_SCHEME
+        or parsed.netloc != "activate"
+        or not target.startswith("discord://-/channels/")
+    ):
+        raise NotificationError("The notification activation link is invalid.")
+    channel_parts = target.removeprefix("discord://-/channels/").split("/")
+    if (
+        len(channel_parts) != 3
+        or channel_parts[0] != "@me" and not channel_parts[0].isdigit()
+        or not channel_parts[1].isdigit()
+        or not channel_parts[2].isdigit()
+    ):
+        raise NotificationError("The notification destination is invalid.")
+    if not executable.is_file():
+        raise NotificationError(f"Phoenix was not found at {executable}")
+    subprocess.Popen(
+        [str(executable), "--url", "--", target],
+        cwd=str(executable.parent),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
 def build_toast_xml(message: ToastMessage) -> bytes:
     toast = ET.Element("toast", {"duration": "short"})
     if message.launch_url:
         toast.set("activationType", "protocol")
-        toast.set("launch", message.launch_url)
+        toast.set("launch", notification_activation_url(message.launch_url))
     visual = ET.SubElement(toast, "visual")
     binding = ET.SubElement(visual, "binding", {"template": "ToastGeneric"})
     ET.SubElement(binding, "text").text = message.title
@@ -227,14 +261,14 @@ class NotificationManager:
             notified_count=count,
         )
 
-    def _command(self) -> list[str]:
+    def _command(self, mode: str = "notifications-run") -> list[str]:
         executable = Path(sys.executable).absolute()
         if getattr(sys, "frozen", False):
             return [
                 str(self.companion_path),
                 "--path",
                 str(self.phoenix_executable),
-                "notifications-run",
+                mode,
             ]
         pythonw = executable.with_name("pythonw.exe")
         interpreter = pythonw if pythonw.is_file() else executable
@@ -244,7 +278,7 @@ class NotificationManager:
             str(entry),
             "--path",
             str(self.phoenix_executable),
-            "notifications-run",
+            mode,
         ]
 
     def _set_autostart(self) -> None:
@@ -277,6 +311,39 @@ class NotificationManager:
                 winreg.DeleteValue(key, AUTOSTART_VALUE)
         except FileNotFoundError:
             pass
+
+    def _set_activation_handler(self) -> None:
+        if sys.platform != "win32":
+            raise NotificationError("Notification activation requires Windows.")
+        import winreg
+
+        root = rf"Software\Classes\{ACTIVATION_SCHEME}"
+        command = subprocess.list2cmdline(self._command("notifications-activate")) + ' "%1"'
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, root, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, None, 0, winreg.REG_SZ, "URL:Phoenix Patcher notification")
+            winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, root + r"\shell\open\command", 0, winreg.KEY_SET_VALUE
+        ) as key:
+            winreg.SetValueEx(key, None, 0, winreg.REG_SZ, command)
+
+    @staticmethod
+    def _remove_activation_handler() -> None:
+        if sys.platform != "win32":
+            return
+        import winreg
+
+        root = rf"Software\Classes\{ACTIVATION_SCHEME}"
+        for path in (
+            root + r"\shell\open\command",
+            root + r"\shell\open",
+            root + r"\shell",
+            root,
+        ):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+            except FileNotFoundError:
+                pass
 
     def _install_companion(self) -> None:
         if not getattr(sys, "frozen", False):
@@ -334,12 +401,14 @@ class NotificationManager:
         self._install_companion()
         self._write_enabled(True)
         try:
+            self._set_activation_handler()
             self._set_autostart()
             if not self._running_pids(self._runtime()):
                 self._start()
         except Exception:
             self._write_enabled(False)
             self._remove_autostart()
+            self._remove_activation_handler()
             raise
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -354,6 +423,7 @@ class NotificationManager:
     def disable(self) -> NotificationStatus:
         self._write_enabled(False)
         self._remove_autostart()
+        self._remove_activation_handler()
         self._wait_for_stop(5)
         return self.status()
 
