@@ -29,7 +29,7 @@ The executable is not code-signed, so Windows SmartScreen may ask for confirmati
 ## What the fix includes
 
 - **Persistent access repair** — a minimal three-byte on-disk patch for the supported native Phoenix build. It survives application and Windows restarts.
-- **Desktop notifications** — direct messages, group DMs, direct mentions, role mentions, and `@everyone` / `@here` mentions produce native Windows toasts. Do Not Disturb, active mutes, read messages, and your own messages are respected.
+- **Desktop notifications** — direct messages, group DMs, direct mentions, role mentions, and `@everyone` / `@here` mentions produce native Windows toasts with Discord's classic message ping. Do Not Disturb, active mutes, read messages, and your own messages are respected.
 - **Normal launch restoration** — clears Phoenix's saved minimized-window flag without discarding the rest of your window layout.
 - **Automatic discovery** — finds the standard Phoenix installation and also supports a custom `Discord.exe` path.
 - **Safe restore** — restores the exact original executable, disables the notification companion, and removes its startup registration.
@@ -46,7 +46,7 @@ Everything is applied through **Apply fixes**. There are no separate notificatio
 - Patching and reapplying are idempotent; restoring refuses to overwrite an unknown executable.
 - The notification companion reads Phoenix's local SQLite cache **read-only**. It does not read `accounts.json`, copy tokens, or open another Discord session.
 - Message bodies are not written to logs. Only a database cursor and non-content service health state are stored.
-- Toasts are delivered locally through Windows' built-in notification platform.
+- Toasts are delivered locally through Windows' built-in notification platform. Their generic Windows audio is disabled, and the companion plays the bundled Discord message sound once per toast.
 - Toast clicks use a private `phoenix-patcher://` activation handler that forwards the exact channel/message destination directly to Phoenix. The system-wide `discord://` association is never changed.
 
 The three-byte executable modification invalidates Phoenix's original Authenticode signature. The signed original remains in the verified backup.
@@ -138,7 +138,7 @@ phoenix_patcher/
   gui.py                  Desktop interface
   notification_cache.py   Read-only message, status, and mention processing
   notifications.py        Toast delivery and companion lifecycle
-assets/                   Application branding
+assets/                   Application branding and notification audio
 docs/assets/              Documentation screenshot
 packaging/                Executable icon and version metadata
 tests/                    Synthetic regression tests

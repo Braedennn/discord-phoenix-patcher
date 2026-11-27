@@ -38,6 +38,12 @@ from .notification_cache import (
 AUTOSTART_VALUE = "PhoenixNotifications"
 APP_USER_MODEL_ID = "com.discord.libdiscord"
 ACTIVATION_SCHEME = "phoenix-patcher"
+NOTIFICATION_SOUND_NAME = "discord-message.wav"
+
+
+def bundled_notification_sound() -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    return base / "assets" / NOTIFICATION_SOUND_NAME
 
 
 class NotificationError(PatcherError):
@@ -99,16 +105,23 @@ def build_toast_xml(message: ToastMessage) -> bytes:
     ET.SubElement(binding, "text").text = message.body
     if message.attribution:
         ET.SubElement(binding, "text", {"placement": "attribution"}).text = message.attribution
-    ET.SubElement(toast, "audio", {"src": "ms-winsoundevent:Notification.Default"})
+    # Windows only supports packaged ms-appx audio for unpackaged WinRT toasts.
+    # Keep the toast silent and play the bundled Discord WAV through the companion.
+    ET.SubElement(toast, "audio", {"silent": "true"})
     return ET.tostring(toast, encoding="utf-8", xml_declaration=True)
 
 
 class WindowsToastSender:
-    """Submit generic Windows toasts through the Windows PowerShell WinRT bridge."""
+    """Submit Windows toasts and play Discord's message sound exactly once."""
+
+    def __init__(self, sound_path: Path | None = None) -> None:
+        self.sound_path = sound_path or bundled_notification_sound()
 
     def send(self, message: ToastMessage) -> None:
         if sys.platform != "win32":
             raise NotificationError("Windows toast notifications require Windows.")
+        if not self.sound_path.is_file():
+            raise NotificationError(f"Discord notification sound was not found at {self.sound_path}")
         payload = base64.b64encode(build_toast_xml(message)).decode("ascii")
         script = f"""
 $ErrorActionPreference = 'Stop'
@@ -150,6 +163,16 @@ $notifier.Show($toast)
             raise NotificationError(
                 f"Windows rejected the toast (PowerShell exit code {result.returncode})."
             )
+        import winsound
+
+        try:
+            # Synchronous playback also works for short-lived CLI/test processes.
+            # SND_NODEFAULT prevents Windows from substituting its own chime.
+            winsound.PlaySound(
+                str(self.sound_path), winsound.SND_FILENAME | winsound.SND_NODEFAULT
+            )
+        except RuntimeError as error:
+            raise NotificationError(f"Could not play the Discord notification sound: {error}") from error
 
 
 class NotificationManager:
@@ -162,6 +185,7 @@ class NotificationManager:
         )
         self.data_dir = self.install_root / "patcher-notifications"
         self.companion_path = self.data_dir / "PhoenixNotifications.exe"
+        self.sound_path = self.data_dir / NOTIFICATION_SOUND_NAME
         self.config_path = self.data_dir / "config.json"
         self.state_path = self.data_dir / "cursor.json"
         self.runtime_path = self.data_dir / "service.json"
@@ -345,6 +369,23 @@ class NotificationManager:
             except FileNotFoundError:
                 pass
 
+    def _install_sound(self) -> None:
+        source = bundled_notification_sound()
+        if not source.is_file():
+            raise NotificationError(f"Bundled Discord notification sound is missing: {source}")
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if self.sound_path.is_file() and sha256_file(source) == sha256_file(self.sound_path):
+            return
+        temporary = self.data_dir / f"{NOTIFICATION_SOUND_NAME}.{uuid.uuid4().hex}.tmp"
+        try:
+            shutil.copy2(source, temporary)
+            if sha256_file(source) != sha256_file(temporary):
+                raise NotificationError("The installed Discord notification sound failed verification.")
+            os.replace(temporary, self.sound_path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
     def _install_companion(self) -> None:
         if not getattr(sys, "frozen", False):
             return
@@ -398,6 +439,7 @@ class NotificationManager:
     def enable(self) -> NotificationStatus:
         discover_account_cache(self.install_root)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._install_sound()
         self._install_companion()
         self._write_enabled(True)
         try:
@@ -428,7 +470,7 @@ class NotificationManager:
         return self.status()
 
     def test_toast(self) -> None:
-        WindowsToastSender().send(
+        WindowsToastSender(self.sound_path).send(
             ToastMessage(
                 "Phoenix Notifications",
                 "Test successful — new mentions and direct messages will appear here.",
@@ -499,7 +541,7 @@ class NotificationService:
             return 0
         account: AccountCache | None = None
         monitor: PhoenixCacheMonitor | None = None
-        sender = WindowsToastSender()
+        sender = WindowsToastSender(self.manager.sound_path)
         last_error: str | None = None
         last_heartbeat = 0.0
         try:

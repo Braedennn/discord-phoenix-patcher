@@ -5,7 +5,7 @@ a = Analysis(
     ['PhoenixPatcher.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets/eni-logo.png', 'assets')],
+    datas=[('assets/eni-logo.png', 'assets'), ('assets/discord-message.wav', 'assets')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

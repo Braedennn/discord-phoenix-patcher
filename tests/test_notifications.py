@@ -18,6 +18,7 @@ from phoenix_patcher.notification_cache import (
 from phoenix_patcher.notifications import (
     ACTIVATION_SCHEME,
     NotificationError,
+    WindowsToastSender,
     activate_notification,
     build_toast_xml,
     notification_activation_url,
@@ -262,6 +263,34 @@ class PhoenixNotificationTests(unittest.TestCase):
         self.assertEqual(activation.scheme, ACTIVATION_SCHEME)
         self.assertEqual(parse_qs(activation.query)["target"], [message.launch_url])
         self.assertNotEqual(activation.scheme, "discord")
+        audio = root.find("audio")
+        self.assertIsNotNone(audio)
+        self.assertEqual(audio.get("silent"), "true")
+        self.assertIsNone(audio.get("src"))
+
+    def test_sender_plays_discord_wav_once_without_windows_fallback(self) -> None:
+        import winsound
+
+        sound = self.root / "discord-message.wav"
+        sound.write_bytes(b"test")
+        message = ToastMessage("Title", "Body", "Attribution", None)
+        with (
+            patch("phoenix_patcher.notifications.subprocess.run") as run,
+            patch("winsound.PlaySound") as play_sound,
+        ):
+            run.return_value.returncode = 0
+            WindowsToastSender(sound).send(message)
+            run.assert_called_once()
+            play_sound.assert_called_once_with(
+                str(sound), winsound.SND_FILENAME | winsound.SND_NODEFAULT
+            )
+
+    def test_sender_requires_bundled_sound(self) -> None:
+        message = ToastMessage("Title", "Body", "Attribution", None)
+        with patch("phoenix_patcher.notifications.subprocess.run") as run:
+            with self.assertRaises(NotificationError):
+                WindowsToastSender(self.root / "missing.wav").send(message)
+            run.assert_not_called()
 
     def test_activation_forwards_directly_to_phoenix_and_rejects_other_targets(self) -> None:
         executable = self.root / "Discord.exe"
