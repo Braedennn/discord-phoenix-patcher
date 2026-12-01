@@ -29,7 +29,7 @@ The executable is not code-signed, so Windows SmartScreen may ask for confirmati
 ## What the fix includes
 
 - **Persistent access repair** — a minimal three-byte on-disk patch for the supported native Phoenix build. It survives application and Windows restarts.
-- **Desktop notifications** — direct messages, group DMs, direct mentions, role mentions, and `@everyone` / `@here` mentions produce native Windows toasts with Discord's classic message ping. Do Not Disturb, active mutes, read messages, and your own messages are respected.
+- **Desktop notifications** — fresh, unread direct messages, group DMs, direct mentions, role mentions, and `@everyone` / `@here` mentions produce native Windows toasts with Discord's classic message ping. Do Not Disturb, active mutes, read messages, and your own messages are respected. Messages loaded from server history are never toasted, and messages received while the PC has been idle for at least 60 seconds are discarded instead of replaying a toast backlog on resume.
 - **Normal launch restoration** — clears Phoenix's saved minimized-window flag without discarding the rest of your window layout.
 - **Automatic discovery** — finds the standard Phoenix installation and also supports a custom `Discord.exe` path.
 - **Safe restore** — restores the exact original executable, disables the notification companion, and removes its startup registration.

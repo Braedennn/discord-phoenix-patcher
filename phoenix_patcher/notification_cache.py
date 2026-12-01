@@ -5,7 +5,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 from urllib.parse import quote
@@ -205,15 +205,30 @@ class CacheReader:
         return self._json_value("read_states", _snowflake_key(channel_id))
 
 
+def _message_timestamp(message: dict) -> datetime | None:
+    value = message.get("timestamp")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc)
+
+
 class PhoenixCacheMonitor:
     """Detect newly cached messages and produce mention/DM toast descriptions."""
 
     MAX_TOASTS_PER_POLL = 20
+    CLOCK_SKEW_ALLOWANCE = timedelta(seconds=30)
 
     def __init__(self, account: AccountCache, state_path: Path) -> None:
         self.account = account
         self.state_path = state_path
         self.last_rowid: int | None = None
+        self._last_poll = datetime.now(timezone.utc)
         try:
             state = json.loads(state_path.read_text(encoding="utf-8"))
             if isinstance(state.get("last_rowid"), int):
@@ -236,13 +251,16 @@ class PhoenixCacheMonitor:
         _atomic_json_write(self.state_path, {"last_rowid": self.last_rowid})
 
     def baseline(self) -> None:
+        self._last_poll = datetime.now(timezone.utc)
         with closing(self._connect()) as connection:
             row = connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()
             self.last_rowid = int(row[0])
         self._save_state()
 
-    def poll(self, deliver: Callable[[ToastMessage], None]) -> int:
+    def poll(self, deliver: Callable[[ToastMessage], None], *, suppress: bool = False) -> int:
         delivered = 0
+        previous_poll = self._last_poll
+        self._last_poll = datetime.now(timezone.utc)
         with closing(self._connect()) as connection:
             maximum = int(
                 connection.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()[0]
@@ -250,6 +268,11 @@ class PhoenixCacheMonitor:
             if self.last_rowid is None or maximum < self.last_rowid:
                 self.last_rowid = maximum
                 self._save_state()
+                return 0
+            if suppress:
+                if maximum != self.last_rowid:
+                    self.last_rowid = maximum
+                    self._save_state()
                 return 0
             rows = list(
                 connection.execute(
@@ -270,7 +293,7 @@ class PhoenixCacheMonitor:
                         continue
                     if not isinstance(message, dict) or status == "dnd":
                         continue
-                    toast = self._toast_for_message(reader, message)
+                    toast = self._toast_for_message(reader, message, previous_poll)
                     if toast is not None:
                         deliver(toast)
                         delivered += 1
@@ -280,9 +303,15 @@ class PhoenixCacheMonitor:
                 self._save_state()
         return delivered
 
-    def _toast_for_message(self, reader: CacheReader, message: dict) -> ToastMessage | None:
+    def _toast_for_message(
+        self, reader: CacheReader, message: dict, not_before: datetime | None = None
+    ) -> ToastMessage | None:
         if message.get("type", 0) not in (0, 19):
             return None
+        if not_before is not None:
+            timestamp = _message_timestamp(message)
+            if timestamp is None or timestamp < not_before - self.CLOCK_SKEW_ALLOWANCE:
+                return None
         message_id = str(message.get("id", ""))
         channel_id = str(message.get("channel_id", ""))
         author = message.get("author") if isinstance(message.get("author"), dict) else {}

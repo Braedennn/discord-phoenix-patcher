@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -136,6 +137,7 @@ class PhoenixNotificationTests(unittest.TestCase):
         roles: list | None = None,
         everyone: bool = False,
         ack: str | None = None,
+        timestamp: str | None = None,
     ) -> str:
         self.message_id += 1
         message_id = str(self.message_id)
@@ -148,6 +150,7 @@ class PhoenixNotificationTests(unittest.TestCase):
             "mentions": mentions or [],
             "mention_roles": roles or [],
             "mention_everyone": everyone,
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
         }
         if guild:
             message["guild_id"] = guild
@@ -175,6 +178,33 @@ class PhoenixNotificationTests(unittest.TestCase):
         self.assertEqual(toast.body, "Hello @Me")
         self.assertEqual(toast.attribution, "Direct message")
         self.assertEqual(toast.launch_url, f"discord://-/channels/@me/200/{message_id}")
+
+    def test_server_history_backfill_never_produces_toasts(self) -> None:
+        historical = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        for _ in range(5):
+            self.add_message(timestamp=historical)
+        self.add_message(
+            channel="400",
+            guild="300",
+            mentions=[{"id": "100"}],
+            timestamp=historical,
+        )
+        self.assertEqual(self.poll(), 0)
+        self.assertEqual(self.deliveries, [])
+
+        self.add_message(content="Actually new")
+        self.assertEqual(self.poll(), 1)
+        self.assertEqual(self.deliveries[0].body, "Actually new")
+
+    def test_idle_suppression_consumes_backlog_without_replay(self) -> None:
+        self.add_message(content="Arrived while idle")
+        self.assertEqual(self.monitor.poll(self.deliveries.append, suppress=True), 0)
+        self.assertEqual(self.poll(), 0)
+        self.assertEqual(self.deliveries, [])
+
+        self.add_message(content="Arrived after resume")
+        self.assertEqual(self.poll(), 1)
+        self.assertEqual(self.deliveries[0].body, "Arrived after resume")
 
     def test_dnd_suppresses_messages_permanently(self) -> None:
         self.set_status("dnd")

@@ -39,6 +39,29 @@ AUTOSTART_VALUE = "PhoenixNotifications"
 APP_USER_MODEL_ID = "com.discord.libdiscord"
 ACTIVATION_SCHEME = "phoenix-patcher"
 NOTIFICATION_SOUND_NAME = "discord-message.wav"
+DESKTOP_IDLE_TIMEOUT_SECONDS = 60
+
+
+def desktop_is_idle(timeout_seconds: int = DESKTOP_IDLE_TIMEOUT_SECONDS) -> bool:
+    if sys.platform != "win32":
+        return False
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+        user32.GetLastInputInfo.restype = ctypes.c_bool
+        kernel32.GetTickCount.restype = ctypes.c_uint
+        info = LASTINPUTINFO(cbSize=ctypes.sizeof(LASTINPUTINFO), dwTime=0)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return False
+        idle_milliseconds = (kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
+        return idle_milliseconds >= timeout_seconds * 1000
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def bundled_notification_sound() -> Path:
@@ -554,7 +577,7 @@ class NotificationService:
                         monitor = PhoenixCacheMonitor(account, self.manager.state_path)
                         monitor.baseline()
                         self.logger.info("Watching the Phoenix message cache")
-                    delivered = monitor.poll(sender.send)
+                    delivered = monitor.poll(sender.send, suppress=desktop_is_idle())
                     self.notified_count += delivered
                     if (
                         delivered
