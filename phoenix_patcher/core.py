@@ -15,7 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
-TOOL_VERSION = "1.1.3"
+TOOL_VERSION = "1.1.4"
 DEFAULT_EXECUTABLE = Path(os.environ.get("LOCALAPPDATA", "")) / "DiscordPhoenix" / "app" / "Discord.exe"
 
 
@@ -47,6 +47,22 @@ class BackupError(PatcherError):
 
 
 @dataclass(frozen=True)
+class BytePatch:
+    name: str
+    offset: int
+    original: bytes
+    replacement: bytes
+
+    def __post_init__(self) -> None:
+        if len(self.original) != len(self.replacement):
+            raise ValueError("Original and replacement byte sequences must have equal lengths")
+        if not self.original:
+            raise ValueError("A patch must contain at least one byte")
+        if self.offset < 0:
+            raise ValueError("Patch offset cannot be negative")
+
+
+@dataclass(frozen=True)
 class PatchSpec:
     build: str
     file_size: int
@@ -55,14 +71,22 @@ class PatchSpec:
     replacement: bytes
     clean_sha256: str
     patched_sha256: str
+    additional_patches: tuple[BytePatch, ...] = ()
+    legacy_patched_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        if len(self.original) != len(self.replacement):
-            raise ValueError("Original and replacement byte sequences must have equal lengths")
-        if not self.original:
-            raise ValueError("A patch must contain at least one byte")
-        if self.offset < 0 or self.offset + len(self.original) > self.file_size:
-            raise ValueError("Patch range is outside the executable")
+        previous_end = -1
+        for patch in sorted(self.patches, key=lambda item: item.offset):
+            if patch.offset < previous_end:
+                raise ValueError("Patch ranges cannot overlap")
+            if patch.offset + len(patch.original) > self.file_size:
+                raise ValueError("Patch range is outside the executable")
+            previous_end = patch.offset + len(patch.original)
+
+    @property
+    def patches(self) -> tuple[BytePatch, ...]:
+        access_gate = BytePatch("access_gate", self.offset, self.original, self.replacement)
+        return (access_gate, *self.additional_patches)
 
 
 PHOENIX_0_1_0_2208 = PatchSpec(
@@ -72,7 +96,16 @@ PHOENIX_0_1_0_2208 = PatchSpec(
     original=bytes.fromhex("55 56 57"),
     replacement=bytes.fromhex("B0 02 C3"),
     clean_sha256="F4186CF28CB5289C0E6764DE11EEF8F91CB205B72284050582AA29B3C0E5CA33",
-    patched_sha256="4E3E6A433C059171FBABBE9E25AD1EE000F7713499FE08C0494CD9B7F9B59215",
+    patched_sha256="03F3F33A75A088FCCD6CAF1D86923BF35A6D1ED07DFD72816BED04186066BB67",
+    additional_patches=(
+        BytePatch(
+            name="build_expiry",
+            offset=0x7FE5B60,
+            original=bytes.fromhex("0F B6 42 11 48 83 F8 03"),
+            replacement=bytes.fromhex("31 C0 89 01 48 89 C8 C3"),
+        ),
+    ),
+    legacy_patched_sha256="4E3E6A433C059171FBABBE9E25AD1EE000F7713499FE08C0494CD9B7F9B59215",
 )
 
 
@@ -264,7 +297,10 @@ class PhoenixPatcher:
         digest = sha256_file(self.executable)
         if size == self.spec.file_size and digest == self.spec.clean_sha256:
             state = PatchState.CLEAN
-        elif size == self.spec.file_size and digest == self.spec.patched_sha256:
+        elif size == self.spec.file_size and digest in (
+            self.spec.patched_sha256,
+            self.spec.legacy_patched_sha256,
+        ):
             state = PatchState.PATCHED
         else:
             state = PatchState.UNKNOWN
@@ -289,35 +325,36 @@ class PhoenixPatcher:
                 f"Discord Phoenix is still running (PID {joined}). Exit it completely, including the system tray, then retry."
             )
 
-    def _check_bytes(self, expected: bytes) -> None:
+    def _check_bytes(self, expected: bytes, *, offset: int | None = None) -> None:
+        patch_offset = self.spec.offset if offset is None else offset
         with self.executable.open("rb") as handle:
-            handle.seek(self.spec.offset)
+            handle.seek(patch_offset)
             actual = handle.read(len(expected))
         if actual != expected:
             raise UnsupportedBuildError(
-                f"Patch signature mismatch at 0x{self.spec.offset:X}; no bytes were changed."
+                f"Patch signature mismatch at 0x{patch_offset:X}; no bytes were changed."
             )
 
-    def _write_patch_bytes(self, value: bytes) -> None:
+    def _write_patch_bytes(self, value: bytes, *, offset: int | None = None) -> None:
+        patch_offset = self.spec.offset if offset is None else offset
         with self.executable.open("r+b") as handle:
-            handle.seek(self.spec.offset)
+            handle.seek(patch_offset)
             handle.write(value)
             handle.flush()
             os.fsync(handle.fileno())
 
     def _create_backup(self) -> None:
-        if self._backup_is_valid():
-            return
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
-        temporary = self.backup_dir / f"Discord.exe.{uuid.uuid4().hex}.tmp"
-        try:
-            shutil.copy2(self.executable, temporary)
-            if sha256_file(temporary) != self.spec.clean_sha256:
-                raise BackupError("The backup failed SHA-256 verification; Phoenix was not changed.")
-            os.replace(temporary, self.backup_path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        if not self._backup_is_valid():
+            self.backup_dir.mkdir(parents=True, exist_ok=True)
+            temporary = self.backup_dir / f"Discord.exe.{uuid.uuid4().hex}.tmp"
+            try:
+                shutil.copy2(self.executable, temporary)
+                if sha256_file(temporary) != self.spec.clean_sha256:
+                    raise BackupError("The backup failed SHA-256 verification; Phoenix was not changed.")
+                os.replace(temporary, self.backup_path)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
         manifest = {
             "tool_version": TOOL_VERSION,
             "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -327,8 +364,18 @@ class PhoenixPatcher:
             "patch_offset": f"0x{self.spec.offset:X}",
             "original_bytes": self.spec.original.hex(),
             "replacement_bytes": self.spec.replacement.hex(),
+            "additional_patches": [
+                {
+                    "name": patch.name,
+                    "patch_offset": f"0x{patch.offset:X}",
+                    "original_bytes": patch.original.hex(),
+                    "replacement_bytes": patch.replacement.hex(),
+                }
+                for patch in self.spec.additional_patches
+            ],
             "clean_sha256": self.spec.clean_sha256,
             "patched_sha256": self.spec.patched_sha256,
+            "legacy_patched_sha256": self.spec.legacy_patched_sha256,
             "backup_file": self.backup_path.name,
         }
         _atomic_json_write(self.manifest_path, manifest)
@@ -384,29 +431,41 @@ class PhoenixPatcher:
     def patch(self) -> PatchResult:
         self._ensure_not_running()
         inspection = self.inspect()
-        if inspection.state == PatchState.PATCHED:
+        upgrading_legacy = (
+            self.spec.legacy_patched_sha256 is not None
+            and inspection.sha256 == self.spec.legacy_patched_sha256
+        )
+        if inspection.state == PatchState.PATCHED and not upgrading_legacy:
             message = "Phoenix fixes are applied and verified." + self._window_fix_message()
             self._enable_notification_fix()
             return PatchResult(False, message, inspection)
         if inspection.state == PatchState.MISSING:
             raise PhoenixNotFoundError(f"Executable not found: {self.executable}")
-        if inspection.state != PatchState.CLEAN:
+        if inspection.state not in (PatchState.CLEAN, PatchState.PATCHED):
             raise UnsupportedBuildError(
                 "This EXE does not match the supported clean or patched build. "
                 f"Supported build: {self.spec.build}. Actual SHA-256: {inspection.sha256}. No bytes were changed."
             )
-        self._check_bytes(self.spec.original)
+        patches = self.spec.additional_patches if upgrading_legacy else self.spec.patches
+        if not patches:
+            raise UnsupportedBuildError("This patched EXE is not a recognized upgrade path.")
+        for patch in patches:
+            self._check_bytes(patch.original, offset=patch.offset)
         self._create_backup()
+        attempted: list[BytePatch] = []
         try:
-            self._write_patch_bytes(self.spec.replacement)
+            for patch in patches:
+                attempted.append(patch)
+                self._write_patch_bytes(patch.replacement, offset=patch.offset)
             final = self.inspect()
-            if final.state != PatchState.PATCHED:
+            if final.state != PatchState.PATCHED or final.sha256 != self.spec.patched_sha256:
                 raise PatcherError("Post-patch SHA-256 verification failed.")
         except Exception:
-            try:
-                self._write_patch_bytes(self.spec.original)
-            except OSError:
-                pass
+            for patch in reversed(attempted):
+                try:
+                    self._write_patch_bytes(patch.original, offset=patch.offset)
+                except OSError:
+                    pass
             raise
         message = f"Fixes applied permanently. Original backup: {self.backup_path}"
         message += self._window_fix_message()
@@ -428,17 +487,24 @@ class PhoenixPatcher:
             )
         if not self._backup_is_valid():
             raise BackupError(f"A verified original backup is required but was not found at {self.backup_path}")
-        self._check_bytes(self.spec.replacement)
+        restoring_legacy = inspection.sha256 == self.spec.legacy_patched_sha256
+        patches = self.spec.patches[:1] if restoring_legacy else self.spec.patches
+        for patch in patches:
+            self._check_bytes(patch.replacement, offset=patch.offset)
+        attempted: list[BytePatch] = []
         try:
-            self._write_patch_bytes(self.spec.original)
+            for patch in patches:
+                attempted.append(patch)
+                self._write_patch_bytes(patch.original, offset=patch.offset)
             final = self.inspect()
             if final.state != PatchState.CLEAN:
                 raise PatcherError("Post-restore SHA-256 verification failed.")
         except Exception:
-            try:
-                self._write_patch_bytes(self.spec.replacement)
-            except OSError:
-                pass
+            for patch in reversed(attempted):
+                try:
+                    self._write_patch_bytes(patch.replacement, offset=patch.offset)
+                except OSError:
+                    pass
             raise
         self._disable_notification_fix()
         return PatchResult(True, "Original Phoenix EXE restored and verified.", final)

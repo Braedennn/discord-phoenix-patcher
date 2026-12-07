@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from phoenix_patcher.core import (
+    BytePatch,
     PatchSpec,
     PatchState,
     PhoenixPatcher,
@@ -37,6 +38,34 @@ def make_fixture(offset: int = 64, size: int = 4096):
         patched_sha256=digest(patched),
     )
     return spec, bytes(clean), bytes(patched)
+
+
+def make_multi_patch_fixture():
+    base, clean, legacy = make_fixture()
+    expiry = BytePatch(
+        name="build_expiry",
+        offset=128,
+        original=bytes.fromhex("0F B6 42 11 48 83 F8 03"),
+        replacement=bytes.fromhex("31 C0 89 01 48 89 C8 C3"),
+    )
+    clean = bytearray(clean)
+    legacy = bytearray(legacy)
+    clean[expiry.offset : expiry.offset + len(expiry.original)] = expiry.original
+    legacy[expiry.offset : expiry.offset + len(expiry.original)] = expiry.original
+    patched = bytearray(legacy)
+    patched[expiry.offset : expiry.offset + len(expiry.original)] = expiry.replacement
+    spec = PatchSpec(
+        build=base.build,
+        file_size=base.file_size,
+        offset=base.offset,
+        original=base.original,
+        replacement=base.replacement,
+        clean_sha256=digest(clean),
+        patched_sha256=digest(patched),
+        additional_patches=(expiry,),
+        legacy_patched_sha256=digest(legacy),
+    )
+    return spec, bytes(clean), bytes(legacy), bytes(patched)
 
 
 class PhoenixPatcherTests(unittest.TestCase):
@@ -133,6 +162,49 @@ class PhoenixPatcherTests(unittest.TestCase):
         self.assertEqual(manager.enable.call_count, 2)
         patcher.restore()
         manager.disable.assert_called_once()
+
+    def test_build_expiry_patch_applies_and_restores(self) -> None:
+        spec, clean, _legacy, patched = make_multi_patch_fixture()
+        self.executable.write_bytes(clean)
+        patcher = self.patcher(spec)
+
+        result = patcher.patch()
+        self.assertTrue(result.changed)
+        self.assertEqual(self.executable.read_bytes(), patched)
+        self.assertEqual(result.inspection.sha256, spec.patched_sha256)
+
+        self.assertFalse(patcher.patch().changed)
+        restored = patcher.restore()
+        self.assertTrue(restored.changed)
+        self.assertEqual(self.executable.read_bytes(), clean)
+
+    def test_legacy_patch_upgrades_and_restores(self) -> None:
+        spec, clean, legacy, patched = make_multi_patch_fixture()
+        self.executable.write_bytes(legacy)
+        patcher = self.patcher(spec)
+        patcher.backup_dir.mkdir(parents=True)
+        patcher.backup_path.write_bytes(clean)
+
+        self.assertEqual(patcher.inspect().state, PatchState.PATCHED)
+        result = patcher.patch()
+        self.assertTrue(result.changed)
+        self.assertEqual(self.executable.read_bytes(), patched)
+        self.assertEqual(patcher.backup_path.read_bytes(), clean)
+
+        restored = patcher.restore()
+        self.assertTrue(restored.changed)
+        self.assertEqual(self.executable.read_bytes(), clean)
+
+    def test_legacy_patch_can_be_restored_without_upgrading(self) -> None:
+        spec, clean, legacy, _patched = make_multi_patch_fixture()
+        self.executable.write_bytes(legacy)
+        patcher = self.patcher(spec)
+        patcher.backup_dir.mkdir(parents=True)
+        patcher.backup_path.write_bytes(clean)
+
+        result = patcher.restore()
+        self.assertTrue(result.changed)
+        self.assertEqual(self.executable.read_bytes(), clean)
 
     def test_unknown_build_is_never_modified(self) -> None:
         spec, clean, _patched = make_fixture()

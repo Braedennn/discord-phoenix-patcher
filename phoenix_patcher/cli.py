@@ -51,7 +51,7 @@ def _print_inspection(inspection: Inspection) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="PhoenixPatcher",
-        description="Persistent access-gate and desktop-notification fixes for Discord Phoenix 0.1.0.2208.",
+        description="Persistent access-gate, build-expiry, and desktop-notification fixes for Discord Phoenix 0.1.0.2208.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {TOOL_VERSION}")
     parser.add_argument("--path", type=Path, help="Path to Phoenix app\\Discord.exe")

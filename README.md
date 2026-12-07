@@ -2,7 +2,7 @@
 
 **A polished, one-click Windows utility that keeps Discord Phoenix working the way it should.**
 
-Apply a persistent access-gate fix, restore mention and direct-message desktop notifications with DND suppression, and repair minimized-at-launch behavior through one carefully verified workflow.
+Apply persistent access-gate and build-expiry fixes, restore mention and direct-message desktop notifications with DND suppression, and repair minimized-at-launch behavior through one carefully verified workflow.
 
 <p align="center">
   <a href="https://github.com/Braedennn/discord-phoenix-patcher/releases/latest">
@@ -29,6 +29,7 @@ The executable is not code-signed, so Windows SmartScreen may ask for confirmati
 ## What the fix includes
 
 - **Persistent access repair** — a minimal three-byte on-disk patch for the supported native Phoenix build. It survives application and Windows restarts.
+- **Build-expiry removal** — the native expiry check always returns the normal valid state, preventing both the blocking **Build expired** screen and advance warnings to update to a newer build. The supported Phoenix build remains usable without changing its version or build date.
 - **Desktop notifications** — fresh, unread direct messages, group DMs, direct mentions, role mentions, and `@everyone` / `@here` mentions produce native Windows toasts with Discord's classic message ping. Do Not Disturb, active mutes, read messages, and your own messages are respected. Messages loaded from server history are never toasted, and messages received while the PC has been idle for at least 60 seconds are discarded instead of replaying a toast backlog on resume.
 - **Normal launch restoration** — clears Phoenix's saved minimized-window flag without discarding the rest of your window layout.
 - **Automatic discovery** — finds the standard Phoenix installation and also supports a custom `Discord.exe` path.
@@ -67,12 +68,12 @@ The notification companion registers only the current user's `PhoenixNotificatio
 | Version | `0.1.0.2208` |
 | Executable size | `518,388,664` bytes |
 | Clean SHA-256 | `F4186CF28CB5289C0E6764DE11EEF8F91CB205B72284050582AA29B3C0E5CA33` |
-| Patched SHA-256 | `4E3E6A433C059171FBABBE9E25AD1EE000F7713499FE08C0494CD9B7F9B59215` |
-| Patch offset | `0x49B3DFB` |
-| Original bytes | `55 56 57` |
-| Replacement bytes | `B0 02 C3` (`mov al, 2; ret`) |
+| Current patched SHA-256 | `03F3F33A75A088FCCD6CAF1D86923BF35A6D1ED07DFD72816BED04186066BB67` |
+| v1.1.3 patched SHA-256 | `4E3E6A433C059171FBABBE9E25AD1EE000F7713499FE08C0494CD9B7F9B59215` |
+| Access-gate patch | `0x49B3DFB`: `55 56 57` → `B0 02 C3` (`mov al, 2; ret`) |
+| Build-expiry patch | `0x7FE5B60`: `0F B6 42 11 48 83 F8 03` → `31 C0 89 01 48 89 C8 C3` (return the valid expiry state) |
 
-Phoenix `0.1.0.2208` is a native Rust/GPUI application, not an Electron/ASAR build. A Phoenix update can replace `Discord.exe`; this release deliberately refuses unknown updated binaries.
+Phoenix `0.1.0.2208` is a native Rust/GPUI application, not an Electron/ASAR build. **Apply fixes** upgrades both clean and v1.1.3-patched executables, reuses the verified clean backup, and verifies the final hash. **Restore original** works from either patched generation. A Phoenix update can replace `Discord.exe`; this release deliberately refuses unknown updated binaries.
 
 ## Restore
 
