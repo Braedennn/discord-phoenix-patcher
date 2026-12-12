@@ -15,7 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
-TOOL_VERSION = "1.1.4"
+TOOL_VERSION = "1.1.6"
 DEFAULT_EXECUTABLE = Path(os.environ.get("LOCALAPPDATA", "")) / "DiscordPhoenix" / "app" / "Discord.exe"
 
 

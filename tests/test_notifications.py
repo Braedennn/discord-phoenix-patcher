@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from phoenix_patcher.notification_cache import (
@@ -45,6 +46,26 @@ def settings_with_status(status: str) -> bytes:
     return field(11, status_settings)
 
 
+class FakeToastProcess:
+    def __init__(self, *responses: str) -> None:
+        self.stdin = Mock()
+        self.stdout = io.StringIO("".join(f"{response}\n" for response in responses))
+        self.exited = False
+
+    def poll(self):
+        return 0 if self.exited else None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.exited = True
+        return 0
+
+    def terminate(self) -> None:
+        self.exited = True
+
+    def kill(self) -> None:
+        self.exited = True
+
+
 class PhoenixNotificationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -54,6 +75,7 @@ class PhoenixNotificationTests(unittest.TestCase):
         for table in (
             "messages",
             "channels",
+            "channel_overwrites",
             "guilds",
             "members",
             "read_states",
@@ -81,8 +103,11 @@ class PhoenixNotificationTests(unittest.TestCase):
             "guilds",
             f"{300:020d}",
             {
-                "properties": {"id": "300", "name": "Test Guild"},
-                "roles": [{"id": "500", "name": "Members"}],
+                "properties": {"id": "300", "name": "Test Guild", "owner_id": "999"},
+                "roles": [
+                    {"id": "300", "name": "@everyone", "permissions": str(1 << 17)},
+                    {"id": "500", "name": "Members", "permissions": "0"},
+                ],
             },
         )
         self.put_json(
@@ -112,7 +137,7 @@ class PhoenixNotificationTests(unittest.TestCase):
         self.connection.close()
         self.temporary.cleanup()
 
-    def put_json(self, table: str, key: str, value: dict) -> None:
+    def put_json(self, table: str, key: str, value: object) -> None:
         encoded = json.dumps(value).encode()
         self.connection.execute(
             f"INSERT OR REPLACE INTO {table} (k, v) VALUES (?, ?)", (key, encoded)
@@ -136,6 +161,7 @@ class PhoenixNotificationTests(unittest.TestCase):
         mentions: list | None = None,
         roles: list | None = None,
         everyone: bool = False,
+        author_roles: list[str] | None = None,
         ack: str | None = None,
         timestamp: str | None = None,
     ) -> str:
@@ -154,6 +180,7 @@ class PhoenixNotificationTests(unittest.TestCase):
         }
         if guild:
             message["guild_id"] = guild
+            message["member"] = {"roles": author_roles or []}
         self.put_json("messages", f"{channel}:{message_id}", message)
         if ack is not None:
             self.put_json(
@@ -230,6 +257,66 @@ class PhoenixNotificationTests(unittest.TestCase):
         self.assertTrue(all(item.attribution == "Test Guild · #general" for item in self.deliveries))
         self.assertEqual(self.poll(), 0)
 
+    def test_ineffective_everyone_mentions_never_produce_toasts(self) -> None:
+        overwrite_key = f"{300:020d}:{400:020d}"
+        self.put_json(
+            "channel_overwrites",
+            overwrite_key,
+            [{"id": "300", "type": 0, "allow": "0", "deny": str(1 << 17)}],
+        )
+        self.add_message(channel="400", guild="300", content="@everyone", everyone=True)
+        self.assertEqual(self.poll(), 0)
+
+        self.put_json(
+            "guilds",
+            f"{300:020d}",
+            {
+                "properties": {"id": "300", "name": "Test Guild", "owner_id": "999"},
+                "roles": [
+                    {"id": "300", "name": "@everyone", "permissions": "0"},
+                    {"id": "500", "name": "Members", "permissions": "0"},
+                ],
+            },
+        )
+        self.put_json("channel_overwrites", overwrite_key, [])
+        self.add_message(channel="400", guild="300", content="@here", everyone=True)
+        self.assertEqual(self.poll(), 0)
+        self.assertEqual(self.deliveries, [])
+
+    def test_everyone_role_member_owner_and_administrator_allows_are_preserved(self) -> None:
+        self.put_json(
+            "channel_overwrites",
+            f"{300:020d}:{400:020d}",
+            [
+                {"id": "300", "type": 0, "allow": "0", "deny": str(1 << 17)},
+                {"id": "500", "type": 0, "allow": str(1 << 17), "deny": "0"},
+                {"id": "900", "type": 1, "allow": str(1 << 17), "deny": "0"},
+            ],
+        )
+        self.add_message(channel="400", guild="300", content="Role allow", everyone=True, author_roles=["500"])
+        self.add_message(channel="400", guild="300", content="Member allow", everyone=True)
+
+        self.put_json(
+            "guilds",
+            f"{300:020d}",
+            {
+                "properties": {"id": "300", "name": "Test Guild", "owner_id": "999"},
+                "roles": [
+                    {"id": "300", "name": "@everyone", "permissions": "0"},
+                    {"id": "500", "name": "Members", "permissions": "0"},
+                    {"id": "600", "name": "Admin", "permissions": str(1 << 3)},
+                ],
+            },
+        )
+        self.add_message(channel="400", guild="300", content="Admin allow", everyone=True, author_roles=["600"])
+        self.add_message(channel="400", guild="300", content="Owner allow", everyone=True, author="999")
+
+        self.assertEqual(self.poll(), 4)
+        self.assertEqual(
+            [toast.body for toast in self.deliveries],
+            ["Role allow", "Member allow", "Admin allow", "Owner allow"],
+        )
+
     def test_self_read_muted_and_suppressed_messages_are_ignored(self) -> None:
         self.add_message(author="100")
         read_message = self.add_message()
@@ -298,29 +385,60 @@ class PhoenixNotificationTests(unittest.TestCase):
         self.assertEqual(audio.get("silent"), "true")
         self.assertIsNone(audio.get("src"))
 
-    def test_sender_plays_discord_wav_once_without_windows_fallback(self) -> None:
+    def test_sender_reuses_worker_and_plays_discord_wav_asynchronously(self) -> None:
         import winsound
 
         sound = self.root / "discord-message.wav"
         sound.write_bytes(b"test")
         message = ToastMessage("Title", "Body", "Attribution", None)
+        process = FakeToastProcess("READY", "OK", "OK")
         with (
-            patch("phoenix_patcher.notifications.subprocess.run") as run,
+            patch("phoenix_patcher.notifications.subprocess.Popen", return_value=process) as popen,
             patch("winsound.PlaySound") as play_sound,
         ):
-            run.return_value.returncode = 0
-            WindowsToastSender(sound).send(message)
-            run.assert_called_once()
-            play_sound.assert_called_once_with(
-                str(sound), winsound.SND_FILENAME | winsound.SND_NODEFAULT
+            sender = WindowsToastSender(sound)
+            sender.prepare()
+            sender.send(message)
+            sender.send(message)
+            sender.close()
+
+            popen.assert_called_once()
+            self.assertEqual(process.stdin.write.call_count, 2)
+            self.assertEqual(play_sound.call_count, 2)
+            play_sound.assert_called_with(
+                str(sound),
+                winsound.SND_FILENAME | winsound.SND_NODEFAULT | winsound.SND_ASYNC,
             )
+
+    def test_sender_restarts_a_failed_worker(self) -> None:
+        sound = self.root / "discord-message.wav"
+        sound.write_bytes(b"test")
+        message = ToastMessage("Title", "Body", "Attribution", None)
+        failed = FakeToastProcess("READY", "ERROR")
+        replacement = FakeToastProcess("READY", "OK")
+        with (
+            patch(
+                "phoenix_patcher.notifications.subprocess.Popen",
+                side_effect=(failed, replacement),
+            ) as popen,
+            patch("winsound.PlaySound"),
+        ):
+            sender = WindowsToastSender(sound)
+            with self.assertRaises(NotificationError):
+                sender.send(message)
+            sender.send(message)
+            sender.close()
+
+            self.assertEqual(popen.call_count, 2)
+            self.assertTrue(failed.exited)
+            self.assertTrue(replacement.exited)
 
     def test_sender_requires_bundled_sound(self) -> None:
         message = ToastMessage("Title", "Body", "Attribution", None)
-        with patch("phoenix_patcher.notifications.subprocess.run") as run:
+        with patch("phoenix_patcher.notifications.subprocess.Popen") as popen:
             with self.assertRaises(NotificationError):
                 WindowsToastSender(self.root / "missing.wav").send(message)
-            run.assert_not_called()
+            popen.assert_not_called()
 
     def test_activation_forwards_directly_to_phoenix_and_rejects_other_targets(self) -> None:
         executable = self.root / "Discord.exe"

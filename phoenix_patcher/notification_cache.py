@@ -17,6 +17,10 @@ class CacheError(PatcherError):
     pass
 
 
+ADMINISTRATOR_PERMISSION = 1 << 3
+MENTION_EVERYONE_PERMISSION = 1 << 17
+
+
 @dataclass(frozen=True)
 class AccountCache:
     user_id: str
@@ -152,6 +156,7 @@ class CacheReader:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
         self._json_cache: dict[tuple[str, str], dict | None] = {}
+        self._overwrite_cache: dict[str, list[dict] | None] = {}
 
     def _json_value(self, table: str, key: str) -> dict | None:
         cache_key = (table, key)
@@ -193,6 +198,24 @@ class CacheReader:
     def guild(self, guild_id: str) -> dict | None:
         return self._json_value("guilds", _snowflake_key(guild_id))
 
+    def channel_overwrites(self, channel_id: str, guild_id: str) -> list[dict] | None:
+        key = f"{_snowflake_key(guild_id)}:{_snowflake_key(channel_id)}"
+        if key in self._overwrite_cache:
+            return self._overwrite_cache[key]
+        row = self.connection.execute("SELECT v FROM channel_overwrites WHERE k = ?", (key,)).fetchone()
+        result: list[dict] | None = []
+        if row:
+            try:
+                value = json.loads(bytes(row[0]).decode("utf-8"))
+                if isinstance(value, list):
+                    result = [item for item in value if isinstance(item, dict)]
+                else:
+                    result = None
+            except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                result = None
+        self._overwrite_cache[key] = result
+        return result
+
     def member(self, guild_id: str, user_id: str) -> dict | None:
         return self._json_value(
             "members", f"{_snowflake_key(guild_id)}:{_snowflake_key(user_id)}"
@@ -203,6 +226,104 @@ class CacheReader:
 
     def read_state(self, channel_id: str) -> dict | None:
         return self._json_value("read_states", _snowflake_key(channel_id))
+
+
+def _permission_bits(value: object) -> int | None:
+    try:
+        result = int(value)  # Discord serializes permission bit sets as decimal strings.
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if result >= 0 else None
+
+
+def _author_can_mention_everyone(
+    reader: CacheReader, message: dict, guild_id: str
+) -> bool | None:
+    """Resolve whether an @everyone/@here tag could actually notify the channel."""
+    author = message.get("author") if isinstance(message.get("author"), dict) else {}
+    author_id = str(author.get("id", ""))
+    guild = reader.guild(guild_id)
+    roles = (guild or {}).get("roles")
+    if not author_id.isdigit() or not isinstance(roles, list):
+        return None
+
+    properties = (guild or {}).get("properties")
+    owner_id = (guild or {}).get("owner_id")
+    if isinstance(properties, dict):
+        owner_id = properties.get("owner_id", owner_id)
+    if owner_id is not None and str(owner_id) == author_id:
+        return True
+
+    role_map = {
+        str(role.get("id")): role
+        for role in roles
+        if isinstance(role, dict) and role.get("id") is not None
+    }
+    everyone_role = role_map.get(guild_id)
+    if everyone_role is None:
+        return None
+    permissions = _permission_bits(everyone_role.get("permissions"))
+    if permissions is None:
+        return None
+
+    member = message.get("member") if isinstance(message.get("member"), dict) else None
+    if member is None:
+        member = reader.member(guild_id, author_id)
+    if member is None or not isinstance(member.get("roles", []), list):
+        return None
+    member_roles = {str(role) for role in member.get("roles", [])}
+    for role_id in member_roles:
+        role = role_map.get(role_id)
+        if role is None:
+            continue
+        role_permissions = _permission_bits(role.get("permissions"))
+        if role_permissions is None:
+            return None
+        permissions |= role_permissions
+
+    # Owners and Administrators bypass every channel overwrite.
+    if permissions & ADMINISTRATOR_PERMISSION:
+        return True
+    overwrites = reader.channel_overwrites(str(message.get("channel_id", "")), guild_id)
+    if overwrites is None:
+        return None
+
+    def apply(current: int, overwrite: dict) -> int | None:
+        allow = _permission_bits(overwrite.get("allow", 0))
+        deny = _permission_bits(overwrite.get("deny", 0))
+        if allow is None or deny is None:
+            return None
+        return (current & ~deny) | allow
+
+    role_allow = 0
+    role_deny = 0
+    member_overwrite = None
+    for overwrite in overwrites:
+        try:
+            overwrite_type = int(overwrite.get("type", -1))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        overwrite_id = str(overwrite.get("id", ""))
+        if overwrite_type == 0 and overwrite_id == guild_id:
+            permissions = apply(permissions, overwrite)
+            if permissions is None:
+                return None
+        elif overwrite_type == 0 and overwrite_id in member_roles:
+            allow = _permission_bits(overwrite.get("allow", 0))
+            deny = _permission_bits(overwrite.get("deny", 0))
+            if allow is None or deny is None:
+                return None
+            role_allow |= allow
+            role_deny |= deny
+        elif overwrite_type == 1 and overwrite_id == author_id:
+            member_overwrite = overwrite
+
+    permissions = (permissions & ~role_deny) | role_allow
+    if member_overwrite is not None:
+        permissions = apply(permissions, member_overwrite)
+        if permissions is None:
+            return None
+    return bool(permissions & MENTION_EVERYONE_PERMISSION)
 
 
 def _message_timestamp(message: dict) -> datetime | None:
@@ -371,7 +492,17 @@ class PhoenixCacheMonitor:
             if notification_level == 3:
                 notification_level = settings.get("message_notifications", 3)
             no_messages = notification_level == 2
-            allowed_everyone = everyone_mention and not suppress_everyone and not no_messages
+            effective_everyone = (
+                _author_can_mention_everyone(reader, message, guild_id)
+                if everyone_mention
+                else None
+            )
+            allowed_everyone = (
+                everyone_mention
+                and effective_everyone is not False
+                and not suppress_everyone
+                and not no_messages
+            )
             allowed_role = role_mention and not suppress_roles and not no_messages
             if not (direct_mention or allowed_everyone or allowed_role):
                 return None

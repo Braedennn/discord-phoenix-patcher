@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import shutil
 import sqlite3
 import subprocess
@@ -40,6 +41,7 @@ APP_USER_MODEL_ID = "com.discord.libdiscord"
 ACTIVATION_SCHEME = "phoenix-patcher"
 NOTIFICATION_SOUND_NAME = "discord-message.wav"
 DESKTOP_IDLE_TIMEOUT_SECONDS = 60
+NOTIFICATION_POLL_INTERVAL_SECONDS = 0.5
 
 
 def desktop_is_idle(timeout_seconds: int = DESKTOP_IDLE_TIMEOUT_SECONDS) -> bool:
@@ -135,26 +137,66 @@ def build_toast_xml(message: ToastMessage) -> bytes:
 
 
 class WindowsToastSender:
-    """Submit Windows toasts and play Discord's message sound exactly once."""
+    """Reuse one WinRT toast worker and play each Discord sound without blocking it."""
 
     def __init__(self, sound_path: Path | None = None) -> None:
         self.sound_path = sound_path or bundled_notification_sound()
+        self._process: subprocess.Popen[str] | None = None
+        self._responses: queue.Queue[str | None] | None = None
+        self._reader: threading.Thread | None = None
+        self._lock = threading.Lock()
 
-    def send(self, message: ToastMessage) -> None:
-        if sys.platform != "win32":
-            raise NotificationError("Windows toast notifications require Windows.")
-        if not self.sound_path.is_file():
-            raise NotificationError(f"Discord notification sound was not found at {self.sound_path}")
-        payload = base64.b64encode(build_toast_xml(message)).decode("ascii")
+    @staticmethod
+    def _read_output(stream, responses: queue.Queue[str | None]) -> None:
+        try:
+            for line in stream:
+                responses.put(line.rstrip("\r\n"))
+        finally:
+            responses.put(None)
+
+    def _wait_locked(self, expected: str) -> None:
+        if self._responses is None:
+            raise NotificationError("The Windows toast worker is not available.")
+        deadline = time.monotonic() + 20
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NotificationError("The Windows toast worker timed out.")
+            try:
+                response = self._responses.get(timeout=remaining)
+            except queue.Empty as error:
+                raise NotificationError("The Windows toast worker timed out.") from error
+            if response is None:
+                raise NotificationError("The Windows toast worker exited unexpectedly.")
+            response = response.strip()
+            if response == expected:
+                return
+            if response == "ERROR":
+                raise NotificationError("Windows rejected the toast notification.")
+
+    def _start_locked(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        self._close_locked()
         script = f"""
 $ErrorActionPreference = 'Stop'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}')))
-$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{APP_USER_MODEL_ID}')
-$notifier.Show($toast)
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+while (($line = [Console]::In.ReadLine()) -ne $null) {{
+    try {{
+        $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+        $xml.LoadXml([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)))
+        $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+        $notifier.Show($toast)
+        [Console]::Out.WriteLine('OK')
+    }} catch {{
+        [Console]::Out.WriteLine('ERROR')
+    }}
+    [Console]::Out.Flush()
+}}
 """
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         powershell = (
@@ -165,7 +207,7 @@ $notifier.Show($toast)
             / "powershell.exe"
         )
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 [
                     str(powershell),
                     "-NoProfile",
@@ -173,29 +215,109 @@ $notifier.Show($toast)
                     "-EncodedCommand",
                     encoded,
                 ],
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=20,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise NotificationError(f"Could not submit the Windows toast: {error}") from error
-        if result.returncode != 0:
-            raise NotificationError(
-                f"Windows rejected the toast (PowerShell exit code {result.returncode})."
-            )
-        import winsound
-
+        except OSError as error:
+            raise NotificationError(f"Could not start the Windows toast worker: {error}") from error
+        responses: queue.Queue[str | None] = queue.Queue()
+        self._process = process
+        self._responses = responses
+        self._reader = threading.Thread(
+            target=self._read_output,
+            args=(process.stdout, responses),
+            name="phoenix-toast-worker-output",
+            daemon=True,
+        )
+        self._reader.start()
         try:
-            # Synchronous playback also works for short-lived CLI/test processes.
-            # SND_NODEFAULT prevents Windows from substituting its own chime.
-            winsound.PlaySound(
-                str(self.sound_path), winsound.SND_FILENAME | winsound.SND_NODEFAULT
-            )
-        except RuntimeError as error:
-            raise NotificationError(f"Could not play the Discord notification sound: {error}") from error
+            self._wait_locked("READY")
+        except NotificationError:
+            self._close_locked()
+            raise
+
+    def _close_locked(self) -> None:
+        process = self._process
+        reader = self._reader
+        self._process = None
+        self._responses = None
+        self._reader = None
+        if process is None:
+            return
+        try:
+            if process.stdin is not None:
+                process.stdin.close()
+        except OSError:
+            pass
+        try:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1)
+
+    def prepare(self) -> None:
+        if sys.platform != "win32":
+            raise NotificationError("Windows toast notifications require Windows.")
+        with self._lock:
+            self._start_locked()
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def send(self, message: ToastMessage) -> None:
+        if not self.sound_path.is_file():
+            raise NotificationError(f"Discord notification sound was not found at {self.sound_path}")
+        payload = base64.b64encode(build_toast_xml(message)).decode("ascii")
+        self.prepare()
+        with self._lock:
+            process = self._process
+            if process is None or process.stdin is None:
+                raise NotificationError("The Windows toast worker is not available.")
+            try:
+                process.stdin.write(payload + "\n")
+                process.stdin.flush()
+            except OSError as error:
+                self._close_locked()
+                raise NotificationError(f"Could not submit the Windows toast: {error}") from error
+
+            import winsound
+
+            try:
+                # Start playback alongside WinRT submission; do not serialize the two.
+                winsound.PlaySound(
+                    str(self.sound_path),
+                    winsound.SND_FILENAME | winsound.SND_NODEFAULT | winsound.SND_ASYNC,
+                )
+            except RuntimeError as error:
+                self._close_locked()
+                raise NotificationError(f"Could not play the Discord notification sound: {error}") from error
+            try:
+                self._wait_locked("OK")
+            except NotificationError:
+                self._close_locked()
+                raise
 
 
 class NotificationManager:
@@ -231,7 +353,7 @@ class NotificationManager:
             {
                 "enabled": enabled,
                 "scope": "mentions_and_dms",
-                "poll_interval_seconds": 1.5,
+                "poll_interval_seconds": NOTIFICATION_POLL_INTERVAL_SECONDS,
             },
         )
 
@@ -493,14 +615,18 @@ class NotificationManager:
         return self.status()
 
     def test_toast(self) -> None:
-        WindowsToastSender(self.sound_path).send(
-            ToastMessage(
-                "Phoenix Notifications",
-                "Test successful — new mentions and direct messages will appear here.",
-                "DND remains suppressed",
-                None,
+        sender = WindowsToastSender(self.sound_path)
+        try:
+            sender.send(
+                ToastMessage(
+                    "Phoenix Notifications",
+                    "Test successful — new mentions and direct messages will appear here.",
+                    "DND remains suppressed",
+                    None,
+                )
             )
-        )
+        finally:
+            sender.close()
 
 
 class NotificationService:
@@ -577,6 +703,7 @@ class NotificationService:
                         monitor = PhoenixCacheMonitor(account, self.manager.state_path)
                         monitor.baseline()
                         self.logger.info("Watching the Phoenix message cache")
+                    sender.prepare()
                     delivered = monitor.poll(sender.send, suppress=desktop_is_idle())
                     self.notified_count += delivered
                     if (
@@ -597,13 +724,14 @@ class NotificationService:
                     if isinstance(error, (OSError, sqlite3.Error)):
                         account = None
                         monitor = None
-                self.stop_event.wait(1.5)
+                self.stop_event.wait(NOTIFICATION_POLL_INTERVAL_SECONDS)
         except Exception as error:
             last_error = str(error)
             self.logger.exception("Notification companion stopped unexpectedly")
             self._write_runtime("error", last_error)
             return 1
         finally:
+            sender.close()
             self.logger.info("Notification companion stopped")
             try:
                 self._write_runtime("stopped", last_error)
